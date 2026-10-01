@@ -21,10 +21,18 @@ node_modules/
 .env.*
 *.local
 
-# Temporary scratch and manual test scripts in root
-scratch/
+# Temporary scratch and manual test scripts in root.
+# These patterns are anchored to the repository root: unanchored, `test_*.py`
+# also matched the real suite under tests/, so the quality gates for the
+# visualizers and the lyrics-identity fixes could never be committed.
+scratch/*
+# ...except the visualizer generator sources: they are the only editable copy of
+# the ~700-line mode block that `scratch/viz/splice.py` writes into tune/tui.py.
+# Git cannot re-include a path whose parent directory is excluded, so the
+# exclusion has to be on the contents rather than on `scratch/` itself.
+!scratch/viz/
 scratch*.html
-test_*.py
-test_*.vtt
-trace.py
+/test_*.py
+/test_*.vtt
+/trace.py
 

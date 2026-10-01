@@ -6,6 +6,11 @@ from unittest.mock import MagicMock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+# Must precede every `tune` import: tune.queue snapshots XDG_CONFIG_HOME/TMPDIR
+# at import time, and without this the suite runs against the real user config
+# and the real control socket.
+from tests import _env  # noqa: E402,F401
+
 from tune.tui import (
     _VIZ_MODES,
     _cur_lyr_line,
@@ -107,11 +112,98 @@ class TestTuiLayout(unittest.TestCase):
         self.assertEqual(ui["lyr_offset"], 0.0)
 
     def test_viz_mode_cycling(self):
-        ui = {"viz_mode": "spectrum"}
-        expected_modes = ["stereo", "wave", "bars", "matrix", "vu", "oscilloscope", "hyperdrive", "dna", "fire", "cyberpunk", "aurora", "spectrum"]
+        ui = {"viz_mode": _VIZ_MODES[0]}
+        expected_modes = list(_VIZ_MODES[1:]) + [_VIZ_MODES[0]]
         for expected in expected_modes:
             _cycle_viz_mode(ui)
             self.assertEqual(ui["viz_mode"], expected)
+
+    def test_cycling_covers_every_mode_and_clears_caches(self):
+        """Cycling must visit every mode exactly once per lap and must drop all
+        per-mode physics buffers (spectrum/peak lists, the scope framebuffer)."""
+        ui = {"viz_mode": _VIZ_MODES[0]}
+        seen = []
+        for _ in range(len(_VIZ_MODES)):
+            _cycle_viz_mode(ui)
+            seen.append(ui["viz_mode"])
+        self.assertEqual(seen, list(_VIZ_MODES[1:]) + [_VIZ_MODES[0]])
+
+        ui["viz_dither_fb"] = [0.1, 0.2, 0.3]
+        ui["viz_xp_bands"] = [1.0, 2.0]
+        ui["viz_wa_peaks"] = [3.0]
+        _cycle_viz_mode(ui)
+        for key in ("viz_dither_fb", "viz_xp_bands", "viz_wa_peaks"):
+            self.assertNotIn(key, ui, f"stale cache {key} survived a mode switch")
+        self.assertIn("viz_mode", ui)
+        self.assertIn("viz_toast", ui)
+
+    def test_retired_visualizer_names_map_to_new_modes(self):
+        """Old saved config values must resolve to a live mode."""
+        from tune.tui import _VIZ_LEGACY, _visualizer, _VIZ_DEFAULT
+        for old in _VIZ_LEGACY:
+            self.assertIn(_VIZ_LEGACY[old], _VIZ_MODES)
+        self.assertNotIn(_VIZ_DEFAULT, ("grain",), "default must be a new mode")
+        self.assertIn(_visualizer(), _VIZ_MODES)
+
+    def test_bg_send_never_raises_when_daemon_is_unreachable(self):
+        """A dead daemon must not print a traceback over the curses UI.
+
+        _bg_send runs send_cmd on a worker thread; send_cmd raises TuneError
+        once its retry budget is spent. An escaping exception is reported by
+        threading's excepthook straight to stderr, which corrupts the TUI and
+        kills the worker. The failure is already surfaced by the status poller
+        as "daemon unreachable", so the send must fail silently.
+        """
+        import threading
+        import tune.tui as tui_mod
+        from tune.client import TuneError
+
+        seen = []
+        real_send = tui_mod.send_cmd
+
+        def boom(verb, arg=""):
+            seen.append((verb, arg))
+            raise TuneError("could not reach tune daemon: [Errno 61] Connection refused")
+
+        errors = []
+        old_hook = threading.excepthook
+        threading.excepthook = lambda a: errors.append(a.exc_value)
+        try:
+            tui_mod.send_cmd = boom
+            before = threading.active_count()
+            tui_mod._bg_send("config", "visualizer spectrum")
+            tui_mod._bg_send("toggle")
+            # give both worker threads a chance to run and blow up
+            deadline = threading.Event()
+            for _ in range(200):
+                if len(seen) >= 2 and threading.active_count() <= before:
+                    break
+                deadline.wait(0.01)
+        finally:
+            tui_mod.send_cmd = real_send
+            threading.excepthook = old_hook
+
+        self.assertEqual(len(seen), 2, "both background sends should have been attempted")
+        self.assertEqual(errors, [], "background send leaked an unhandled exception")
+
+    def test_bg_send_delivers_the_command_when_daemon_is_alive(self):
+        """Sanity check the other direction: the fix must not swallow the call."""
+        import tune.tui as tui_mod
+
+        seen = []
+        real_send = tui_mod.send_cmd
+        try:
+            tui_mod.send_cmd = lambda verb, arg="": seen.append((verb, arg)) or {"ok": True}
+            tui_mod._bg_send("playindex", "3")
+            for _ in range(200):
+                if seen:
+                    break
+                threading_wait = __import__("threading").Event()
+                threading_wait.wait(0.01)
+        finally:
+            tui_mod.send_cmd = real_send
+
+        self.assertEqual(seen, [("playindex", "3")])
 
     def test_live_position_interpolation(self):
         import time
@@ -242,7 +334,7 @@ class TestTuiDualPaneRendering(unittest.TestCase):
             "queue_len": 15,
         }
         ui = {
-            "viz_mode": "fire",
+            "viz_mode": "bars",
             "lyr_lines": [{"start": 40.0, "end": 50.0, "text": "I'm a motherfuckin' starboy"}],
             "lyr_offset": 0.0,
         }
@@ -252,7 +344,7 @@ class TestTuiDualPaneRendering(unittest.TestCase):
         self.assertIn("Skye Mini Player", rendered_text)
         self.assertIn("Starboy - The Weeknd", rendered_text)
         self.assertIn("I'm a motherfuckin' starboy", rendered_text)
-        self.assertIn("VIZ: FIRE", rendered_text)
+        self.assertIn("VIZ: BARS", rendered_text)
         self.assertIn("VOL 85%", rendered_text)
         self.assertIn("RPT ALL", rendered_text)
         self.assertIn("SHUF ON", rendered_text)
@@ -450,22 +542,21 @@ class TestVisualizerContainment(unittest.TestCase):
                 self.assertLessEqual(x + _display_width(string), W - 1)
 
     def test_mode_switch_clears_ghost_artifacts(self):
-        """Switching from a taller mode (spectrum: 5 rows) to a shorter mode (vu: 2-3 rows)
-        must cleanly blank all rows upfront so no leftover artifacts remain."""
+        """Switching between visualizer modes must cleanly blank all rows upfront so no leftover artifacts remain."""
         scr = MockStdscr(h=30, w=100)
         status = {"state": "playing", "volume": 80}
         viz_top = 4
         viz_h = 5
 
-        # Render spectrum first
+        # Render one mode first
         _draw_amp(scr, status, amp_t=1.0, w=100, ui={"viz_mode": "spectrum"}, viz_top=viz_top, viz_h=viz_h, total_h=30)
-        # Now render vu on the same screen (simulating frame updates)
+        # Now render a different mode on the same screen (frame updates)
         scr_calls_len = len(scr.calls)
-        _draw_amp(scr, status, amp_t=1.1, w=100, ui={"viz_mode": "vu"}, viz_top=viz_top, viz_h=viz_h, total_h=30)
+        _draw_amp(scr, status, amp_t=1.1, w=100, ui={"viz_mode": "radial"}, viz_top=viz_top, viz_h=viz_h, total_h=30)
 
-        # Ensure all rows in viz_top..viz_top+viz_h were written with blank spaces during vu frame
-        vu_calls = scr.calls[scr_calls_len:]
-        cleared_rows = {call[0] for call in vu_calls if call[2] == " " * (100 - 2)}
+        # Ensure all rows were blanked on every frame
+        later_calls = scr.calls[scr_calls_len:]
+        cleared_rows = {call[0] for call in later_calls if call[2] == " " * (100 - 2)}
         expected_rows = set(range(viz_top, viz_top + viz_h))
         self.assertTrue(expected_rows.issubset(cleared_rows), "All visualizer rows must be cleared upfront on each frame")
 
@@ -627,12 +718,12 @@ class TestLaunchpadHome(unittest.TestCase):
         scr = MockStdscr(h=30, w=100)
         ui = {}
         status = {"state": "idle"}
-        _draw_home(scr, status, h=30, w=100, amp_t=1.0, ui=ui)
+        _draw_home(scr, status, ui, h=30, w=100, amp_t=1.0)
         all_text = " ".join(call[2] for call in scr.calls)
-        self.assertIn("S K Y E   M U S I C   O S", all_text)
-        self.assertIn("SPOTLIGHT SEARCH", all_text)
-        self.assertIn("STANDBY AUDIO RADAR", all_text)
-        self.assertIn("Quick Moods", all_text)
+        self.assertIn("S K Y E", all_text)
+        self.assertIn("STUDIO HIFI", all_text)
+        self.assertIn("SHORTCUTS", all_text)
+        self.assertIn("RECENT", all_text)
 
     def test_home_key_navigation_and_actions(self):
         from unittest.mock import patch
@@ -649,36 +740,31 @@ class TestLaunchpadHome(unittest.TestCase):
         # 't' switches to theme
         self.assertEqual(_home_key(ord("t"), "home", status, ui, "", [], 0, False, "", {})[0], "theme")
 
-        # '1' - '5' triggers mood and switches to now
+        # '1' - '5' triggers mood and stays on home
         with patch("tune.tui._bg_send") as mock_bg:
             res = _home_key(ord("1"), "home", status, ui, "", [], 0, False, "", {})
-            self.assertEqual(res[0], "now")
+            self.assertEqual(res[0], "home")
             mock_bg.assert_called_with("mood", "lofi beats chill")
 
         with patch("tune.tui._bg_send") as mock_bg:
             res = _home_key(ord("2"), "home", status, ui, "", [], 0, False, "", {})
-            self.assertEqual(res[0], "now")
+            self.assertEqual(res[0], "home")
             mock_bg.assert_called_with("mood", "synthwave retrowave 80s")
 
         with patch("tune.tui._bg_send") as mock_bg:
             res = _home_key(ord("r"), "home", status, ui, "", [], 0, False, "", {})
-            self.assertEqual(res[0], "now")
+            self.assertEqual(res[0], "home")
             mock_bg.assert_called_with("radio")
 
         with patch("tune.tui._bg_send") as mock_bg:
             res = _home_key(ord("f"), "home", status, ui, "", [], 0, False, "", {})
-            self.assertEqual(res[0], "now")
+            self.assertEqual(res[0], "home")
             mock_bg.assert_called_with("favs", "play")
 
         with patch("tune.tui._bg_send") as mock_bg:
             res = _home_key(ord("j"), "home", status, ui, "", [], 0, False, "", {})
             self.assertEqual(res[0], "now")
             mock_bg.assert_called_with("dj", "")
-
-        with patch("tune.tui._bg_send") as mock_bg:
-            res = _home_key(ord("d"), "home", status, ui, "", [], 0, False, "", {})
-            self.assertEqual(res[0], "now")
-            mock_bg.assert_called_with("focus", "lofi beats")
 
     def test_home_key_search_transitions(self):
         from unittest.mock import patch
@@ -721,13 +807,15 @@ class TestLaunchpadHome(unittest.TestCase):
         from unittest.mock import patch
         import tune.cli as cli
 
-        with patch("tune.cli.ensure_daemon"), \
-             patch("tune.cli.send_cmd", return_value={"ok": True, "data": {"title": "Starboy"}}), \
+        # Patch tune.client, not tune.cli: cli now imports the client lazily via
+        # _client(), so the names only exist on the client module at call time.
+        with patch("tune.client.ensure_daemon"), \
+             patch("tune.client.send_cmd", return_value={"ok": True, "data": {"title": "Starboy"}}), \
              patch("sys.stdout"):
             code = cli.run(["starboy"])
             self.assertEqual(code, 0)
 
-        with patch("tune.cli.ensure_daemon"), \
+        with patch("tune.client.ensure_daemon"), \
              patch("tune.tui.run") as mock_tui:
             code = cli.run(["home"])
             self.assertEqual(code, 0)

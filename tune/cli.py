@@ -3,11 +3,20 @@
 from __future__ import annotations
 
 import argparse
-import subprocess
 import sys
 
 from . import __version__
-from .client import ensure_daemon, send_cmd
+
+
+def _client():
+    """Resolve the daemon client on first use.
+
+    `client` drags in the socket and subprocess stack: ~17ms that `--help`,
+    `--version` and argument errors never need. Deferring it keeps those paths
+    near bare-interpreter cost.
+    """
+    from .client import ensure_daemon, send_cmd
+    return ensure_daemon, send_cmd
 
 
 
@@ -191,110 +200,142 @@ def _print_lyrics(d: dict) -> None:
         print(ln["text"])
 
 
-def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(
-        prog="skye", description="Skye Player — terminal music player (YouTube, no login)")
-    p.add_argument("--version", action="version", version=f"tune {__version__}")
-    sub = p.add_subparsers(dest="cmd")
-    sub.add_parser("daemon", help="run the background player daemon (internal)")
-    sub.add_parser("play").add_argument("query", nargs="+", help="song(s) to search & play now")
-    sub.add_parser("add").add_argument("query", nargs="+", help="song(s) to queue (keep playing)")
-    sub.add_parser("mix", help="shuffle a playlist or search + play immediately").add_argument(
-        "query", nargs="+", help="YouTube playlist URL, search query, or video URL")
-    sub.add_parser("mood", help="play an intelligent session for a mood").add_argument(
-        "mood", nargs="+",
-        help="<mood> [language] [artist] — e.g. 'sad hindi', 'focus english', 'sad punjabi sidhu'")
-    sub.add_parser("radio", help="radio from an artist, song, genre, or URL").add_argument(
-        "seed", nargs="+")
-    sub.add_parser("similar", help="play tracks like a song (default: current)").add_argument(
-        "song", nargs="*", default="")
-    sub.add_parser("discover", help="play fresh tracks you haven't heard")
-    bc = sub.add_parser("broadcast", help="broadcast your session (Skyecast P2P)")
-    bc.add_argument("--name", help="custom broadcast name (e.g. sharad-lofi)", required=True)
-    jn = sub.add_parser("join", help="join a Skyecast P2P session")
-    jn.add_argument("name", help="name of the broadcast to join")
-    fc = sub.add_parser("focus", help="enter Focus OS (DND, Slack sync, play music)")
-    fc.add_argument("duration", type=int, nargs="?", default=60, help="duration in minutes (default 60)")
-    fc.add_argument("query", nargs="*", default=["lofi", "beats"], help="music to play (default: lofi beats)")
-    q = sub.add_parser("queue", help="smart queue control")
-    q.add_argument("action", nargs="?", default="status",
-                   help="add | remove | move | shuffle | clear | smart")
-    q.add_argument("args", nargs="*", help="action arguments")
-    sr = sub.add_parser("search", help="search YouTube (or --source soundcloud) and list results")
-    sr.add_argument("--source", default="", help="source: youtube | soundcloud")
-    sr.add_argument("query")
-    sub.add_parser("pause", help="pause playback")
-    sub.add_parser("resume", help="resume playback")
-    sub.add_parser("toggle", help="play/pause toggle")
-    sub.add_parser("next", help="play next track")
-    sub.add_parser("prev", help="play previous track")
-    sub.add_parser("stop", help="stop playback (queue kept)")
-    sub.add_parser("volume").add_argument("amount", help="0-130, or +5 / -5")
-    sub.add_parser("loop", help="set/clear A-B section loop marker (a, b, clear)").add_argument("point", nargs="?", default="")
-    sub.add_parser("pitch", help="shift pitch in semitones (-12 to +12, e.g. +2, -1, reset)").add_argument("semitones", nargs="?", default="")
-    sub.add_parser("speed").add_argument("x", help="playback speed, e.g. 1.5 / 0.8 / 1")
-    sub.add_parser("device").add_argument("name", nargs="?", default="",
-                                          help="audio device name (omit to list)")
-    sub.add_parser("download", help="download a song or current track as audio").add_argument("song", nargs="?", default="")
-    sub.add_parser("scan", help="scan local directory for audio tracks").add_argument("path", nargs="?", default="~/Music")
-    sub.add_parser("downloads", help="list offline downloaded audio tracks")
-    sub.add_parser("eq", help="cycle or set 10-band equalizer preset (flat, bass, bass_extreme, vocal, acoustic, cyberpunk, rock, pop)").add_argument("preset", nargs="?", default="next")
-    sub.add_parser("seek").add_argument("amount", help="e.g. +30 / -15 / 60")
-    sub.add_parser("remove").add_argument("n", type=int, help="queue position (1-based)")
-    sub.add_parser("playindex").add_argument("n", type=int, help="jump to queue position (1-based)")
-    mv = sub.add_parser("move", help="move a queue item between positions (1-based)")
-    mv.add_argument("from")
-    mv.add_argument("to")
-    sub.add_parser("clear", help="empty the queue")
-    sub.add_parser("undo", help="undo the last remove/clear")
-    m3u = sub.add_parser("m3u", help="M3U playlist import/export")
-    m3u_sub = m3u.add_subparsers(dest="m3u_action", required=True)
+# ── Subcommand registry ─────────────────────────────────────────────────────
+# Building all 61 argparse subparsers cost ~80ms on *every* invocation -- more
+# than the socket round-trip the command actually performs. Declaring them as
+# data lets us construct only the one the user asked for. The full set is still
+# built for `--help`, `--version` and unrecognised input, where the listing is
+# the entire point.
+#
+# `_SPECS` is machine-generated by scratch/gen_specs.py, which introspects the
+# previous hand-written parser so the two are provably equivalent. Each entry
+# is (help_text_or_None, positional_args, optional_args); a help of None means
+# the command is deliberately unlisted in `skye --help`.
+#
+# To add a command: append it to `_SPECS` and to `SUBCOMMANDS`. Use a custom
+# builder only if it needs nested subparsers.
+_SPECS: dict = {
+    'daemon': ('run the background player daemon (internal)', (), ()),
+    'play': (None, ((['query'], {'nargs': '+', 'help': 'song(s) to search & play now'}),), ()),
+    'add': (None, ((['query'], {'nargs': '+', 'help': 'song(s) to queue (keep playing)'}),), ()),
+    'mix': ('shuffle a playlist or search + play immediately', ((['query'], {'nargs': '+', 'help': 'YouTube playlist URL, search query, or video URL'}),), ()),
+    'mood': ('play an intelligent session for a mood', ((['mood'], {'nargs': '+', 'help': "<mood> [language] [artist] — e.g. 'sad hindi', 'focus english', 'sad punjabi sidhu'"}),), ()),
+    'radio': ('radio from an artist, song, genre, or URL', ((['seed'], {'nargs': '+'}),), ()),
+    'similar': ('play tracks like a song (default: current)', ((['song'], {'nargs': '*', 'default': ''}),), ()),
+    'discover': ("play fresh tracks you haven't heard", (), ()),
+    'broadcast': ('broadcast your session (Skyecast P2P)', (), ((['--name'], {'required': True, 'help': 'custom broadcast name (e.g. sharad-lofi)'}),)),
+    'join': ('join a Skyecast P2P session', ((['name'], {'help': 'name of the broadcast to join'}),), ()),
+    'focus': ('enter Focus OS (DND, Slack sync, play music)', ((['duration'], {'nargs': '?', 'default': 60, 'type': int, 'help': 'duration in minutes (default 60)'}), (['query'], {'nargs': '*', 'default': ['lofi', 'beats'], 'help': 'music to play (default: lofi beats)'}),), ()),
+    'queue': ('smart queue control', ((['action'], {'nargs': '?', 'default': 'status', 'help': 'add | remove | move | shuffle | clear | smart'}), (['args'], {'nargs': '*', 'help': 'action arguments'}),), ()),
+    'search': ('search YouTube (or --source soundcloud) and list results', ((['query'], {}),), ((['--source'], {'default': '', 'help': 'source: youtube | soundcloud'}),)),
+    'pause': ('pause playback', (), ()),
+    'resume': ('resume playback', (), ()),
+    'toggle': ('play/pause toggle', (), ()),
+    'next': ('play next track', (), ()),
+    'prev': ('play previous track', (), ()),
+    'stop': ('stop playback (queue kept)', (), ()),
+    'volume': (None, ((['amount'], {'help': '0-130, or +5 / -5'}),), ()),
+    'loop': ('set/clear A-B section loop marker (a, b, clear)', ((['point'], {'nargs': '?', 'default': ''}),), ()),
+    'pitch': ('shift pitch in semitones (-12 to +12, e.g. +2, -1, reset)', ((['semitones'], {'nargs': '?', 'default': ''}),), ()),
+    'speed': (None, ((['x'], {'help': 'playback speed, e.g. 1.5 / 0.8 / 1'}),), ()),
+    'device': (None, ((['name'], {'nargs': '?', 'default': '', 'help': 'audio device name (omit to list)'}),), ()),
+    'download': ('download a song or current track as audio', ((['song'], {'nargs': '?', 'default': ''}),), ()),
+    'scan': ('scan local directory for audio tracks', ((['path'], {'nargs': '?', 'default': '~/Music'}),), ()),
+    'downloads': ('list offline downloaded audio tracks', (), ()),
+    'eq': ('cycle or set 10-band equalizer preset (flat, bass, bass_extreme, vocal, acoustic, cyberpunk, rock, pop)', ((['preset'], {'nargs': '?', 'default': 'next'}),), ()),
+    'seek': (None, ((['amount'], {'help': 'e.g. +30 / -15 / 60'}),), ()),
+    'remove': (None, ((['n'], {'type': int, 'help': 'queue position (1-based)'}),), ()),
+    'playindex': (None, ((['n'], {'type': int, 'help': 'jump to queue position (1-based)'}),), ()),
+    'move': ('move a queue item between positions (1-based)', ((['from'], {}), (['to'], {}),), ()),
+    'clear': ('empty the queue', (), ()),
+    'undo': ('undo the last remove/clear', (), ()),
+    'shuffle': ('toggle shuffle', (), ()),
+    'repeat': (None, ((['mode'], {'choices': ['all', 'one', 'off']}),), ()),
+    'list': ('show the queue', ((['filter'], {'nargs': '?', 'default': '', 'help': 'only show matching tracks'}),), ()),
+    'status': ("show what's playing", (), ()),
+    'info': ('show details for the current track', (), ()),
+    'history': ('recently played tracks', ((['n'], {'nargs': '?', 'type': int, 'help': 'play the nth entry'}),), ()),
+    'recents': ('recently played (alias for history)', ((['n'], {'nargs': '?', 'type': int, 'help': 'play the nth entry'}),), ()),
+    'stats': ('most-played stats', (), ()),
+    'lyrics': ('show synced lyrics for the current track', (), ()),
+    'art': ('show terminal album art for the current track', (), ()),
+    'share': ("copy the current track's URL, or --queue for the whole queue", (), ((['--queue'], {'default': False, 'help': 'share the full queue as a playlist URL', 'action': 'store_true'}),)),
+    'dj': ('start/control DJ session (start, off, scratch)', ((['action'], {'nargs': '?', 'default': '', 'help': "DJ action: 'on', 'off', 'scratch'"}),), ()),
+    'import': (None, ((['arg'], {'nargs': '+', 'help': 'import spotify <playlist-url>'}),), ()),
+    'rate': (None, ((['n'], {'type': int, 'choices': range(0, 6), 'help': 'rate the current track 0-5'}),), ()),
+    'wrapped': ('your all-time listening in review', (), ()),
+    'doctor': ('health check (mpv, yt-dlp, network)', (), ()),
+    'playlist': ('manage named playlists', ((['action'], {'choices': ['save', 'load', 'add', 'show', 'delete', 'list', 'smart']}), (['name'], {'nargs': '?', 'default': '', 'help': 'playlist name, or smart mode'}),), ()),
+    'fav': ('favorite / unfavorite the current track', (), ()),
+    'favs': ('show favorites', ((['action'], {'nargs': '?', 'default': '', 'choices': ['play'], 'help': 'play favorites'}),), ()),
+    'bookmark': ('bookmark the current position in the track', ((['label'], {'nargs': '?', 'default': '', 'help': 'optional label'}),), ()),
+    'bookmarks': ('list bookmarks', ((['n'], {'nargs': '?', 'type': int, 'help': 'jump to bookmark <n>'}),), ()),
+    'sleep': (None, ((['minutes'], {'nargs': '?', 'default': '', 'help': "minutes, or 'off' to cancel"}),), ()),
+    'airdrop': ('AirDrop the web remote URL to your iPhone/iPad', (), ()),
+    'remote': ('show mobile web remote URLs, QR code, and AirDrop link', (), ()),
+    'home': ('open Skye Music Launchpad Home', (), ()),
+    'quit': ('stop the daemon and player', (), ()),
+}
+
+
+SUBCOMMANDS = (
+    'daemon', 'play', 'add', 'mix', 'mood', 'radio', 'similar', 'discover',
+    'broadcast', 'join', 'focus', 'queue', 'search', 'pause', 'resume',
+    'toggle', 'next', 'prev', 'stop', 'volume', 'loop', 'pitch', 'speed',
+    'device', 'download', 'scan', 'downloads', 'eq', 'seek', 'remove',
+    'playindex', 'move', 'clear', 'undo', 'm3u', 'shuffle', 'repeat', 'list',
+    'status', 'info', 'history', 'recents', 'stats', 'lyrics', 'art', 'share',
+    'dj', 'import', 'rate', 'wrapped', 'doctor', 'playlist', 'fav', 'favs',
+    'bookmark', 'bookmarks', 'sleep', 'airdrop', 'remote', 'home', 'quit',
+)
+
+
+def _add_simple(sub, name: str) -> None:
+    help_text, positionals, optionals = _SPECS[name]
+    p = sub.add_parser(name) if help_text is None else sub.add_parser(name, help=help_text)
+    for args, kw in positionals:
+        p.add_argument(*args, **kw)
+    for args, kw in optionals:
+        p.add_argument(*args, **kw)
+
+
+def _add_m3u(sub) -> None:
+    p = sub.add_parser("m3u", help="M3U playlist import/export")
+    m3u_sub = p.add_subparsers(dest="m3u_action", required=True)
     m3u_export = m3u_sub.add_parser("export")
     m3u_export.add_argument("name")
     m3u_export.add_argument("file", nargs="?", default="")
     m3u_import = m3u_sub.add_parser("import")
     m3u_import.add_argument("file")
     m3u_import.add_argument("name", nargs="?", default="")
-    sub.add_parser("shuffle", help="toggle shuffle")
-    sub.add_parser("repeat").add_argument("mode", choices=["all", "one", "off"])
-    sub.add_parser("list", help="show the queue").add_argument(
-        "filter", nargs="?", default="", help="only show matching tracks")
-    sub.add_parser("status", help="show what's playing")
-    sub.add_parser("info", help="show details for the current track")
-    sub.add_parser("history", help="recently played tracks").add_argument(
-        "n", nargs="?", type=int, default=None, help="play the nth entry")
-    sub.add_parser("recents", help="recently played (alias for history)").add_argument(
-        "n", nargs="?", type=int, default=None, help="play the nth entry")
-    sub.add_parser("stats", help="most-played stats")
-    sub.add_parser("lyrics", help="show synced lyrics for the current track")
-    sub.add_parser("art", help="show terminal album art for the current track")
-    sub.add_parser("share", help="copy the current track's URL, or --queue for the whole queue").add_argument(
-        "--queue", action="store_true", help="share the full queue as a playlist URL")
-    dj_p = sub.add_parser("dj", help="start/control DJ session (start, off, scratch)")
-    dj_p.add_argument("action", nargs="?", default="", help="DJ action: 'on', 'off', 'scratch'")
-    sub.add_parser("import").add_argument("arg", nargs="+", help="import spotify <playlist-url>")
-    sub.add_parser("rate").add_argument("n", type=int, choices=range(6), help="rate the current track 0-5")
-    sub.add_parser("wrapped", help="your all-time listening in review")
-    sub.add_parser("doctor", help="health check (mpv, yt-dlp, network)")
-    pl = sub.add_parser("playlist", help="manage named playlists")
 
 
-    pl.add_argument("action",
-                    choices=["save", "load", "add", "show", "delete", "list", "smart"])
-    pl.add_argument("name", nargs="?", default="", help="playlist name, or smart mode")
-    sub.add_parser("fav", help="favorite / unfavorite the current track")
-    favs = sub.add_parser("favs", help="show favorites")
-    favs.add_argument("action", nargs="?", choices=["play"], default="", help="play favorites")
-    sub.add_parser("bookmark", help="bookmark the current position in the track").add_argument(
-        "label", nargs="?", default="", help="optional label")
-    sub.add_parser("bookmarks", help="list bookmarks").add_argument(
-        "n", nargs="?", type=int, default=None, help="jump to bookmark <n>")
-    sub.add_parser("sleep").add_argument("minutes", nargs="?", default="",
-                                         help="minutes, or 'off' to cancel")
-    sub.add_parser("airdrop", help="AirDrop the web remote URL to your iPhone/iPad")
-    sub.add_parser("remote", help="show mobile web remote URLs, QR code, and AirDrop link")
-    sub.add_parser("home", help="open Skye Music Launchpad Home")
-    sub.add_parser("quit", help="stop the daemon and player")
+_CUSTOM_BUILDERS = {"m3u": _add_m3u}
+
+
+def build_parser(only: str | None = None) -> argparse.ArgumentParser:
+    """Build the CLI parser.
+
+    `only` registers a single subcommand, which is all a normal invocation
+    needs. Pass None for the full set -- required whenever the command list is
+    itself the output (--help, --version, bad input).
+    """
+    p = argparse.ArgumentParser(
+        prog="skye", description="Skye Player \u2014 terminal music player (YouTube, no login)")
+    p.add_argument("--version", action="version", version=f"tune {__version__}")
+    sub = p.add_subparsers(dest="cmd")
+
+    if only is not None and only in _CUSTOM_BUILDERS:
+        _CUSTOM_BUILDERS[only](sub)
+    elif only is not None and only in _SPECS:
+        _add_simple(sub, only)
+    else:
+        for name in SUBCOMMANDS:
+            builder = _CUSTOM_BUILDERS.get(name)
+            if builder is not None:
+                builder(sub)
+            else:
+                _add_simple(sub, name)
     return p
 
 
@@ -314,8 +355,17 @@ def run(argv: list[str]) -> int:
     if argv and not argv[0].startswith("-") and argv[0] not in KNOWN_COMMANDS:
         argv = ["play"] + argv
 
-    p = build_parser()
+    # Register just the one subcommand we are about to run. When the command
+    # list is itself the output (--help / --version / a typo) fall back to the
+    # full set, because then the listing is what the user asked to see.
+    wants_help = any(a in ("-h", "--help", "--version") for a in argv)
+    only = None if (wants_help or not argv or argv[0].startswith("-")) else argv[0]
+    p = build_parser(only)
     args = p.parse_args(argv)
+
+    # Past this point every branch talks to the daemon, so pay for the import
+    # here; --help / --version / argparse errors all exit inside parse_args.
+    ensure_daemon, send_cmd = _client()
 
     if args.cmd is None:
         ensure_daemon()
@@ -366,6 +416,7 @@ def run(argv: list[str]) -> int:
     if args.cmd == "share":
         try:
             if args.queue:
+                import subprocess  # only `share` / `remote` need it
                 resp = send_cmd("share")
                 data = resp.get("data") or {}
                 url = data.get("url")
@@ -388,6 +439,7 @@ def run(argv: list[str]) -> int:
         return 0
     if args.cmd in ("remote", "airdrop"):
         try:
+            import subprocess  # only `share` / `remote` need it
             resp = send_cmd("remote")
             port = (resp.get("data") or {}).get("port")
             if not port:

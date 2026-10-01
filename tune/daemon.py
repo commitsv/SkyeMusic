@@ -29,6 +29,7 @@ from typing import cast
 
 from . import __version__
 from .art import render as render_art
+from .audio import get_tap
 from .config import Config
 from .discord import DiscordRPC
 from .library import load_library, scan_directory
@@ -209,6 +210,10 @@ class Daemon:
         self._undo: list = []  # ("remove", i, track) | ("clear", tr, idx) |
                               # ("replace", tr, idx) | ("shuffle", tr)
         self._eq_preset: str = str(self.cfg.get("equalizer_preset") or "flat")
+        # Real audio for the visualizer. Entirely optional: if ffmpeg is
+        # missing or a track cannot be decoded, snapshot() reports ok=0
+        # and the visualizer falls back to its modelled drivers.
+        self._tap = get_tap(enabled=bool(self.cfg.get("audio_reactive", True)))
         self._ab_loop_a: float | None = None
         self._ab_loop_b: float | None = None
         self._pitch: float = 0.0
@@ -321,6 +326,11 @@ class Daemon:
         if self.cfg.get("notify", True):
             from .notify import notify_track
             notify_track(track)
+        # Analyse the same source in parallel so the visualizer has real audio.
+        # Spawned off-thread: ffmpeg start-up must never delay playback.
+        if self._tap is not None:
+            threading.Thread(target=self._tap.start, args=(target_path,),
+                             daemon=True).start()
         # Background prefetch lyrics for current and upcoming tracks so track changes have 0ms latency
         threading.Thread(target=self._prefetch_lyrics_worker, args=(track,), daemon=True).start()
         self._prefetch_next_locked()
@@ -2841,6 +2851,10 @@ class Daemon:
                     "mood_artist": self._session_artist,
                     "smart_queue": bool(self.cfg.get("smart_queue")),
                     "dj_mode": getattr(self, "_dj_mode", False),
+                    # Measured, not modelled. Absent when unavailable so the
+                    # TUI falls back cleanly.
+                    "audio": (self._tap.snapshot()
+                              if self._tap is not None else {"ok": 0}),
                     "fav": self._is_fav(now.url if now else None),
                     "direct_url": self._cached_direct(now.url) if now else None,
                     "eq": getattr(self, "_eq_preset", "flat"),
@@ -2905,17 +2919,77 @@ def run() -> None:
         print("tune: daemon already running", file=sys.stderr)
         sys.exit(1)
 
+    # Publish our pid so a client that finds the socket dead can identify and
+    # reclaim this daemon. Without it a wedged lock holder is invisible and
+    # every command times out against the lock forever.
+    _pid_file = LOCK_FILE.with_suffix(".pid")
+    try:
+        _pid_file.write_text(str(os.getpid()))
+    except OSError:
+        pass
+
     daemon = Daemon()
     daemon._evq = queue.Queue()
     if os.path.exists(CTRL_SOCK):
         os.unlink(CTRL_SOCK)
 
+    # ── Bind the control socket FIRST ───────────────────────────────────────
+    # The control channel is how clients learn the daemon exists, so it must not
+    # sit behind mpv startup and the auto-resume fetch: those are slow and
+    # network-bound, and binding last meant every `tune <verb>` blocked for the
+    # whole boot (often past the client's own budget) before it could even be
+    # answered. Coming up first lets status/ping reply immediately while the
+    # player finishes initialising behind them.
+    server_cls = type("_Server", (CtrlServer,), {"daemon_ref": daemon})
+    server = None
+    for _attempt in range(10):  # retry past a stale socket / brief bind race
+        if os.path.exists(CTRL_SOCK):
+            try:
+                os.unlink(CTRL_SOCK)
+            except OSError:
+                pass
+        try:
+            server = server_cls(str(CTRL_SOCK), CtrlHandler)
+            break
+        except OSError:
+            time.sleep(0.2)
+    if server is None:
+        log("could not bind control socket; giving up")
+        sys.exit(1)
+
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    log(f"daemon listening (tune {__version__}, control socket {CTRL_SOCK})")
+
+    def _shutdown(*_args) -> None:
+        daemon._stop.set()
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
+
+    def _boot_failed(msg: str) -> None:
+        log(msg)
+        print(f"tune: {msg}", file=sys.stderr)
+        try:
+            server.shutdown()
+            server.server_close()
+        except Exception:
+            pass
+        if os.path.exists(CTRL_SOCK):
+            try:
+                os.unlink(CTRL_SOCK)
+            except OSError:
+                pass
+        try:
+            _pid_file.unlink()
+        except OSError:
+            pass
+        sys.exit(1)
+
     try:
         daemon._spawn_mpv()
     except MpvError as e:
-        log(f"failed to start mpv: {e}")
-        print(f"tune: {e}", file=sys.stderr)
-        sys.exit(1)
+        _boot_failed(f"failed to start mpv: {e}")
 
     # Auto-resume: if the restored queue has a current track, load it in paused state
     with daemon._lock:
@@ -2950,32 +3024,7 @@ def run() -> None:
         except OSError as e:
             log(f"remote control failed to bind :{http_port}: {e}")
 
-    server_cls = type("_Server", (CtrlServer,), {"daemon_ref": daemon})
-    server = None
-    for _attempt in range(10):  # retry past a stale socket / brief bind race
-        if os.path.exists(CTRL_SOCK):
-            try:
-                os.unlink(CTRL_SOCK)
-            except OSError:
-                pass
-        try:
-            server = server_cls(str(CTRL_SOCK), CtrlHandler)
-            break
-        except OSError:
-            time.sleep(0.2)
-    if server is None:
-        log("could not bind control socket; giving up")
-        sys.exit(1)
-
-    def _shutdown(*_args) -> None:
-        daemon._stop.set()
-        threading.Thread(target=server.shutdown, daemon=True).start()
-
-    signal.signal(signal.SIGTERM, _shutdown)
-    signal.signal(signal.SIGINT, _shutdown)
-
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    log(f"daemon ready (tune {__version__}, control socket {CTRL_SOCK})")
+    log("daemon ready")
 
     while not daemon._stop.is_set():
         time.sleep(0.2)
@@ -2996,3 +3045,7 @@ def run() -> None:
     lock_fh.close()
     if os.path.exists(CTRL_SOCK):
         os.unlink(CTRL_SOCK)
+    try:
+        _pid_file.unlink()
+    except OSError:
+        pass

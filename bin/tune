@@ -1,16 +1,22 @@
-#!/bin/bash
-# tune — play music in the terminal (streams from YouTube, no login).
-# Locates the project root even when invoked through a symlink.
-set -euo pipefail
+#!/usr/bin/env python3
+"""tune / skye — play music in the terminal (streams from YouTube, no login).
 
-SELF="${BASH_SOURCE[0]}"
-if [ -L "$SELF" ]; then
-  LINK="$(readlink "$SELF")"
-  case "$LINK" in
-    /*) SELF="$LINK" ;;
-    *) SELF="$(dirname "$SELF")/$LINK" ;;
-  esac
-fi
-ROOT="$(cd "$(dirname "$SELF")/.." && pwd)"
-export PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}"
-exec python3 -m tune "$@"
+This is a Python shim rather than the bash wrapper it replaced. Bash cost ~27ms
+per invocation (startup, `readlink`, `cd`, `pwd`) before Python had even begun,
+which was a third of a fast `skye status`. Python resolves the symlink in a few
+microseconds instead.
+
+The project root is located through any symlink in the chain, so
+`~/.local/bin/skye -> .../tune/bin/tune` keeps working.
+"""
+import os
+import sys
+
+_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+
+from tune.cli import main  # noqa: E402
+
+if __name__ == "__main__":
+    sys.exit(main() or 0)

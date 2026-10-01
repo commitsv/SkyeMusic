@@ -1,4 +1,8 @@
-"""Track model, queue state, and shared runtime paths for tune."""
+"""Track model and queue state for tune.
+
+The runtime path constants now live in `tune.paths`; they are re-exported here
+because most modules historically imported them from the queue.
+"""
 
 from __future__ import annotations
 
@@ -8,24 +12,20 @@ import random
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-# --- Runtime paths ---------------------------------------------------------
-# Shared by every module; kept here because the queue owns the persistence.
-_HOME = Path.home()
-CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", _HOME / ".config")) / "tune"
-QUEUE_FILE = CONFIG_DIR / "queue.json"
-LOCK_FILE = CONFIG_DIR / "daemon.lock"
-LOG_FILE = CONFIG_DIR / "tune.log"
-PLAYLIST_DIR = CONFIG_DIR / "playlists"
-FAVORITES_FILE = CONFIG_DIR / "favorites.json"
-HISTORY_FILE = CONFIG_DIR / "history.json"
-BOOKMARKS_FILE = CONFIG_DIR / "bookmarks.json"
-DOWNLOADS_DIR = CONFIG_DIR / "downloads"
-DOWNLOADS_INDEX = DOWNLOADS_DIR / "index.json"
-
-# Sockets live in $TMPDIR, which is per-user on macOS.
-_SOCK_DIR = Path(os.environ.get("TMPDIR", "/tmp"))
-CTRL_SOCK = _SOCK_DIR / "tune-ctrl.sock"
-MPV_SOCK = _SOCK_DIR / "tune-mpv.sock"
+from .paths import (  # noqa: F401  (re-exported for the existing call sites)
+    BOOKMARKS_FILE,
+    CONFIG_DIR,
+    CTRL_SOCK,
+    DOWNLOADS_DIR,
+    DOWNLOADS_INDEX,
+    FAVORITES_FILE,
+    HISTORY_FILE,
+    LOCK_FILE,
+    LOG_FILE,
+    MPV_SOCK,
+    PLAYLIST_DIR,
+    QUEUE_FILE,
+)
 
 VOLUME_MAX = 130
 

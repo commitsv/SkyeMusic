@@ -9,7 +9,7 @@ import json
 import os
 from pathlib import Path
 
-from .queue import CONFIG_DIR
+from .paths import CONFIG_DIR
 
 DEFAULTS = {
     "volume": 80,             # default volume for a fresh start
@@ -31,7 +31,11 @@ DEFAULTS = {
     "lastfm_user": "",        # last.fm username for scrobbling
     "lastfm_token": "",       # last.fm API token (MD5 of password)
     "crossfade": 0,           # crossfade seconds (0=off, 2-5 for a DJ-like blend)
-    "visualizer": "eq",       # eq | spectrum
+    "visualizer": "scope",  # scope | sunburst | timeline | vector | harvest | bars | matrix | vu | ripple | spectrogram
+    # Real-audio visualizer: a second decoder analyses the same source so the
+    # display tracks level and beats. Costs one extra ffmpeg per track; set
+    # False to fall back to the modelled drivers.
+    "audio_reactive": True,
     "equalizer": "",          # 10-band EQ lavfi string e.g. "1000:6,2000:3"
     "cache_streams": False,   # auto-save played streams to ~/.cache/tune/streams
     "discord_app_id": "",     # Discord Rich Presence app id ("" = disabled)

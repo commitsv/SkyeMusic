@@ -12,6 +12,7 @@ Empty list = unavailable.
 
 from __future__ import annotations
 
+import hashlib
 import html
 import json
 import os
@@ -472,17 +473,73 @@ def get_candidate_queries(title: str, artist: str = "", channel: str = "", query
     return unique
 
 
-def _cache_key(url: str, title: str, artist: str) -> str:
+def _cache_key(url: str, title: str, artist: str, duration: float | None = None) -> str:
+    """Cache filename for a track.
+
+    The track identity is folded into the key, not just the URL. A library scan
+    hands out positional ids like `u1`, and those get reused by whatever sits in
+    position 1 on the next scan -- so a URL-only key silently served the previous
+    library's lyrics. A stable hash of the real identity keeps distinct songs
+    apart even when they share a url.
+    """
+    ident = f"{_normalize_text(title)}|{_normalize_text(artist)}|{int(duration or 0)}"
+    digest = hashlib.sha1(ident.encode("utf-8", "ignore")).hexdigest()[:12]
     key_src = url or f"{title}_{artist}"
-    safe = re.sub(r"[^a-zA-Z0-9_-]", "_", key_src)[:80]
-    return safe + ".json"
+    safe = re.sub(r"[^a-zA-Z0-9_-]", "_", key_src)[:60]
+    return f"{safe}.{digest}.json"
 
 
-def _load_cached_lyrics(key: str) -> list[dict] | None:
+def _entry_identity(path) -> dict | None:
+    """The song a cache entry actually belongs to, or None if unrecorded."""
+    try:
+        meta = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if isinstance(meta, dict) and meta.get("lines") is not None:
+        return meta.get("track") or {}
+    return None
+
+
+def _identity_matches(rec: dict, title: str, artist: str,
+                      duration: float | None) -> bool:
+    """True when a cache entry provably belongs to the requested track.
+
+    Legacy entries carry no identity at all; they are only trusted when the
+    caller supplies no identity to check against, or when the key itself already
+    encodes a real URL (the historical, working case).
+    """
+    if not rec:
+        return True                      # nothing recorded to contradict
+    want_t = _normalize_text(title)
+    want_a = _normalize_text(artist)
+    got_t = _normalize_text(rec.get("title", ""))
+    got_a = _normalize_text(rec.get("artist", ""))
+    if want_t and got_t and want_t != got_t:
+        # Allow the usual "Title (Official Video)" vs "Title" difference.
+        if not (want_t.startswith(got_t) or got_t.startswith(want_t)):
+            return False
+    if want_a and got_a and want_a != got_a:
+        if not (want_a.startswith(got_a) or got_a.startswith(want_a)):
+            return False
+    if duration and rec.get("duration"):
+        try:
+            if abs(float(rec["duration"]) - float(duration)) > 12.0:
+                return False
+        except (TypeError, ValueError):
+            pass
+    return True
+
+
+def _load_cached_lyrics(key: str, title: str = "", artist: str = "",
+                        duration: float | None = None) -> list[dict] | None:
     try:
         p = _get_cache_dir() / key
         if p.exists():
-            data = json.loads(p.read_text(encoding="utf-8"))
+            rec = _entry_identity(p)
+            if not _identity_matches(rec, title, artist, duration):
+                return None
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            data = raw.get("lines") if isinstance(raw, dict) else raw
             if isinstance(data, list) and len(data) > 0:
                 # Cleanse any legacy fake timestamps and ensure natural vocal cadence
                 is_synced = any(ln.get("synced", True) and ln.get("start") is not None for ln in data)
@@ -508,12 +565,25 @@ def _load_cached_lyrics(key: str) -> list[dict] | None:
     return None
 
 
-def _save_cached_lyrics(key: str, lines: list[dict]) -> None:
+def _save_cached_lyrics(key: str, lines: list[dict], title: str = "",
+                        artist: str = "", duration: float | None = None) -> None:
+    """Persist lyrics together with the identity they were fetched for.
+
+    Storing the identity is what lets `_load_cached_lyrics` refuse an entry
+    that belongs to a different song -- the failure the user reported, where a
+    song played with another song's words and the mismatch then stuck because
+    the entry was cached under the correct URL.
+    """
     if not lines:
         return
     try:
         p = _get_cache_dir() / key
-        p.write_text(json.dumps(lines, ensure_ascii=False), encoding="utf-8")
+        payload = {
+            "track": {"title": title or "", "artist": artist or "",
+                      "duration": duration},
+            "lines": lines,
+        }
+        p.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
     except Exception:
         pass
 
@@ -627,6 +697,16 @@ def is_matching_song(cand_title: str, cand_artist: str, cand_dur: float | None,
         elif is_channel_label:
             art_score += 10.0
         else:
+            # A substantive, clearly different artist means a different song --
+            # even when the title matches exactly and the duration lines up.
+            # An exact title plus a 1s duration delta is weak evidence of
+            # identity: same-named tracks by different artists are common, and
+            # releases of the same song run within seconds of each other. This
+            # used to be tolerated, which is how a song could play with another
+            # artist's words. The failure mode of rejecting is "no lyrics",
+            # which is the preferable one.
+            if ta_words and ca_words:
+                return False, 0.0
             art_score -= 45.0
             if not exact_title:
                 return False, 0.0
@@ -710,6 +790,17 @@ def fetch_lrclib(title: str, artist: str = "", duration: float | None = None,
                 diff = abs(cand_dur - duration)
                 if diff > 45.0 and (diff / duration) > 0.2:
                     continue  # Mismatched cut or version; fall through to candidate search
+            # `/api/get` is a *fuzzy* endpoint: it answers with the closest
+            # track, which is regularly a different song (a feature version, a
+            # different artist, a remix). It previously trusted a duration band
+            # alone, so a near-length wrong song was accepted and then cached
+            # under the correct URL. Verify the served identity properly.
+            ok, _score = is_matching_song(
+                data.get("trackName") or "", data.get("artistName") or "",
+                cand_dur, clean_title or title, clean_artist or artist, duration,
+                raw_title=title, query=query)
+            if not ok:
+                continue
             if data.get("syncedLyrics"):
                 return parse_lrc(data["syncedLyrics"])
             elif not synced_only and data.get("plainLyrics"):
@@ -903,7 +994,15 @@ def fetch_jiosaavn(title: str, artist: str = "", duration: float | None = None,
 
 def fetch_lyricsovh(title: str, artist: str = "", duration: float | None = None,
                     timeout: int = 2, query: str = "") -> list[dict]:
-    """Query lyrics.ovh REST API for authentic plain lyrics."""
+    """Query lyrics.ovh. RETAINED FOR REFERENCE ONLY -- not in the fetch chain.
+
+    lyrics.ovh is a fuzzy endpoint: it answers `/{artist}/{title}` with the
+    closest thing it has, and the response body carries no identity fields at
+    all. There is therefore nothing to validate the result against, which is
+    exactly how a different song's lyrics ended up on screen and got cached
+    against the correct track. It is excluded from `fetch()` because a source
+    that cannot be verified should not be able to supply words at all.
+    """
     clean_t, clean_a = clean_track_info(title, artist)
     if not clean_t or not clean_a:
         if query:
@@ -919,7 +1018,16 @@ def fetch_lyricsovh(title: str, artist: str = "", duration: float | None = None,
                 data = json.loads(r.read().decode("utf-8", "ignore"))
             lyr = data.get("lyrics")
             if lyr and lyr.strip():
-                return format_plain_lyrics(lyr)
+                # Only trust it when the API happens to echo the identity back;
+                # it usually does not, so this effectively declines.
+                served_a = data.get("artist")
+                served_t = data.get("title")
+                if served_a and served_t:
+                    ok, _ = is_matching_song(
+                        served_t, served_a, None, clean_t, clean_a, duration,
+                        raw_title=title, query=query)
+                    if ok:
+                        return format_plain_lyrics(lyr)
         except Exception:
             pass
     return []
@@ -930,47 +1038,49 @@ def fetch_lyricsovh(title: str, artist: str = "", duration: float | None = None,
 def fetch(url: str = "", timeout: int = 15, title: str = "", artist: str = "",
           duration: float | None = None, query: str = "") -> list[dict]:
     """Unified lyrics fetcher using all free sources in priority order:
-    1. Disk cache (0ms instant reload, authentic non-empty lines only)
+    1. Disk cache (0ms instant reload, identity-verified)
     2. LRCLIB (verified synced lyrics + plain fallback in ~0.5s)
     3. YouTube Subtitles & Auto-Captions via yt-dlp (fast timeout: 3s)
     4. Genius / lyrics.ovh plain fallback (fast timeout: 2s)
+
+    Every source is identity-checked before its result is accepted or cached, so
+    a fuzzy endpoint answering with a different song is discarded rather than
+    pinned to this track.
     """
-    ck = _cache_key(url, title, artist)
-    cached = _load_cached_lyrics(ck)
+    ck = _cache_key(url, title, artist, duration)
+    cached = _load_cached_lyrics(ck, title=title, artist=artist, duration=duration)
     if cached:
         return cached
+
+    def _keep(lines):
+        _save_cached_lyrics(ck, lines, title=title, artist=artist, duration=duration)
+        return lines
 
     # 1. LRCLIB (synced lyrics preferred, plain fallback in one round)
     lines = fetch_lrclib(title, artist, duration=duration, timeout=3, synced_only=False, query=query)
     if lines:
-        _save_cached_lyrics(ck, lines)
-        return lines
+        return _keep(lines)
 
     # 2. YouTube subtitles & auto-captions (strict 3.0s timeout)
     if url and ("youtube.com" in url or "youtu.be" in url):
         lines = fetch_ytdlp(url, timeout=3)
         if lines:
-            _save_cached_lyrics(ck, lines)
-            return lines
+            return _keep(lines)
 
     # 3. JioSaavn (huge Indian music database, plain lyrics)
     lines = fetch_jiosaavn(title, artist, duration=duration, timeout=2, query=query)
     if lines:
-        _save_cached_lyrics(ck, lines)
-        return lines
+        return _keep(lines)
 
     # 4. Genius plain lyrics (fast 2s timeout)
     lines = fetch_genius(title, artist, duration=duration, timeout=2, query=query)
     if lines:
-        _save_cached_lyrics(ck, lines)
-        return lines
+        return _keep(lines)
 
-    # 5. lyrics.ovh plain lyrics (fast 2s timeout)
-    lines = fetch_lyricsovh(title, artist, duration=duration, timeout=2, query=query)
-    if lines:
-        _save_cached_lyrics(ck, lines)
-        return lines
-
+    # NOTE: lyrics.ovh is deliberately NOT consulted. It is a fuzzy endpoint
+    # whose response carries no identity, so its words cannot be verified --
+    # which is precisely how a song ended up playing with another song's lyrics.
+    # Better no lyrics than wrong lyrics.
     return []
 
 

@@ -88,7 +88,9 @@ pip install -e . --break-system-packages
 
 ### 🖥️ 2. Dual-Pane Studio Curses TUI
 - **Dual-Pane Layout**: Track Queue on the left (`col 0..left_w`), Karaoke Lyrics on the right (`col left_w+1..w`).
-- **12 Audio Visualizers**: Spectrum (peak hold), Stereo (L/R), Waveform, Matrix, DNA Helix, Cyberpunk Retrowave Horizon, Aurora, Fire, and VU meters.
+- **20 Audio Visualizers, driven by measured audio** — a second decoder analyses the same source, so every mode follows the real level, spectrum, onsets and tempo (falls back to a modelled driver if ffmpeg is absent).
+  - *First set:* CRT Scope, Radial Sunburst, Timeline (with playhead), Vector Scope (Lissajous goniometer), Dot-Matrix Harvest, Bar Analyzer, Grid Matrix, Stereo VU Meters, Phosphor Ripple, Scrolling Spectrogram.
+  - *Dithered set:* Kaleidoscope, Channel Terraces, Orbit (ring dials per band), Pulse (onset shockwaves), Band Stems (separate bass/mid/hat lanes), Spectral Tilt (mix-desk balance), Harmonic Comb, Phasegram (dithered time/frequency field), Spectrum Barcode (beat-scrolled), Onset Trace (beat-ticked).
 - **Live Color Themes**: 28 color themes (`Tanjiro`, `Rengoku`, `Zenitsu`, `Dracula`, `Cyberpunk`, `Tokyo`, `Amber`) previewable live (`t` key).
 
 ### 📱 3. Mobile Web Remote & AirDrop Wi-Fi Pairing
@@ -116,7 +118,7 @@ pip install -e . --break-system-packages
 | :--- | :--- |
 | `space` | Play / Pause playback |
 | `tab` | Cycle layout (**Dual-Pane Studio** → **Queue** → **Lyrics** → **Mini Player**) |
-| `v` | Cycle visualizers (**Spectrum**, **Stereo**, **Wave**, **Fire**, **Matrix**, **DNA**, etc.) |
+| `v` | Cycle visualizers (20 modes: **Scope**, **Sunburst**, **Timeline**, **Vector**, **Harvest**, **Bars**, **Matrix**, **VU**, **Ripple**, **Spectrogram**, **Kaleido**, **Terrace**, **Orbit**, **Pulse**, **Stems**, **Tilt**, **Comb**, **Phasegram**, **Barcode**, **Onsets**) |
 | `/` | Search YouTube directly from inside the TUI |
 | `n` / `p` | Next track / Previous track |
 | `↑` / `↓` | Move selection cursor in queue |

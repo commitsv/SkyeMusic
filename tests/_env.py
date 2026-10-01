@@ -1,24 +1,11 @@
-"""Shared, isolated runtime state for the test suite.
+"""Back-compat shim.
 
-`XDG_CONFIG_HOME`/`TMPDIR` are process-global and read at import time, so every
-test module must use ONE shared temp root. `clean()` resets it between tests so
-no module leaks state (config.json, queue.json) into another.
+The isolated runtime state now lives in `tests/__init__.py` so that importing
+the `tests` package is enough to guarantee isolation before any `tune` import
+happens. This module stays because the existing suites say
+`from tests import _env` and then call `_env.clean()`.
 """
 
-import os
-import shutil
-import tempfile
+from . import ROOT, TMP, XDG, clean  # noqa: F401
 
-_root = tempfile.mkdtemp(prefix="tune-test-")
-_XDG = os.path.join(_root, "xdg")
-_TMP = os.path.join(_root, "tmp")
-os.environ["XDG_CONFIG_HOME"] = _XDG
-os.environ["TMPDIR"] = _TMP
-os.makedirs(_XDG, exist_ok=True)
-os.makedirs(_TMP, exist_ok=True)
-
-
-def clean() -> None:
-    for d in (_XDG, _TMP):
-        shutil.rmtree(d, ignore_errors=True)
-        os.makedirs(d, exist_ok=True)
+__all__ = ["ROOT", "XDG", "TMP", "clean"]
