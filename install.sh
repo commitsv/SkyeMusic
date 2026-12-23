@@ -71,7 +71,7 @@ esac
 
 # 3. Install Python Package & Binaries
 echo -e "${BOLD}[2/4] Installing Python package & CLI binaries...${RESET}"
-REPO_URL="https://github.com/sharadvc/SkyeMusic.git"
+REPO_URL="https://github.com/commitsv/SkyeMusic.git"
 SCRIPT_DIR=""
 if [ -n "${BASH_SOURCE[0]}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
     SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

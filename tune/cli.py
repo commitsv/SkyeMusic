@@ -210,7 +210,7 @@ def build_parser() -> argparse.ArgumentParser:
         "song", nargs="*", default="")
     sub.add_parser("discover", help="play fresh tracks you haven't heard")
     bc = sub.add_parser("broadcast", help="broadcast your session (Skyecast P2P)")
-    bc.add_argument("--name", help="custom broadcast name (e.g. sharad-lofi)", required=True)
+    bc.add_argument("--name", help="custom broadcast name (e.g. ambient-lofi)", required=True)
     jn = sub.add_parser("join", help="join a Skyecast P2P session")
     jn.add_argument("name", help="name of the broadcast to join")
     fc = sub.add_parser("focus", help="enter Focus OS (DND, Slack sync, play music)")

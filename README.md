@@ -66,7 +66,7 @@ Install from PyPI or directly from source:
 pip install tune-cli
 
 # Or clone & install locally
-git clone https://github.com/sharadvc/SkyeMusic.git
+git clone https://github.com/commitsv/SkyeMusic.git
 cd SkyeMusic
 
 # Install in editable mode
